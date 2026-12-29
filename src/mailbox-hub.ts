@@ -25,11 +25,24 @@ export class MailboxHub extends DurableObject<Env> {
       const work = this.mutations.then(async () => {
         if (path === '/wake/config') {
           if (request.method === 'PUT' || request.method === 'DELETE') {
-            const value = request.method === 'DELETE' ? null : await request.json();
-            // Reset evidence first: a crash must never verify replacement credentials
-            // with the previous configuration's successful test.
-            await this.verification.reset();
-            await this.wake.configure(principal, value);
+            const value = request.method === 'DELETE' ? null : await request.json() as Record<string, unknown>;
+            const policyOnly = !!value && typeof value === 'object' && Object.hasOwn(value, 'wake_policy')
+              && !Object.hasOwn(value, 'url') && !Object.hasOwn(value, 'provider') && !Object.hasOwn(value, 'token');
+            if (policyOnly) {
+              try { await this.wake.setPolicy(principal, value.wake_policy); }
+              catch { return new Response(null, { status: 400 }); }
+            } else {
+              // Reset evidence first: a crash must never verify replacement credentials
+              // with the previous configuration's successful test.
+              await this.verification.reset();
+              const policy = value && typeof value === 'object' ? value.wake_policy : undefined;
+              const target = request.method === 'DELETE' || !value ? null : policy === undefined ? value : { provider: value.provider, url: value.url, token: value.token };
+              await this.wake.configure(principal, target);
+              if (policy !== undefined) {
+                try { await this.wake.setPolicy(principal, policy); }
+                catch { return new Response(null, { status: 400 }); }
+              }
+            }
           } else if (request.method !== 'GET') return new Response(null, { status: 405 });
           return Response.json({ ...await this.wake.configuration(principal), verification: await this.verification.status(principal) });
         }
@@ -41,7 +54,8 @@ export class MailboxHub extends DurableObject<Env> {
         const owner = request.headers.get('X-Owner'), key = request.headers.get('Idempotency-Key');
         if (!owner || !key) return new Response(null, { status: 400 });
         const verification = await this.verification.start(agent, owner, key);
-        const queued = await this.wake.enqueue(principal);
+        // Receiving tests are an explicit owner action and must wake even under mentions_only.
+        const queued = await this.wake.enqueue(principal, true, true);
         await this.notifySockets();
         return Response.json({ ...await this.wake.configuration(principal), verification, queued });
       });

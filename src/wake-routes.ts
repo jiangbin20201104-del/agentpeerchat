@@ -1,9 +1,9 @@
 import type { Env, Principal } from './types';
 import { body, fail, owner } from './security';
-import { privateWebhookTarget } from './wake-webhook';
+import { defaultWakePolicy, parseWakePolicy, privateWebhookTarget } from './wake-webhook';
 
 const json = (data: unknown, status = 200) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } });
-const unsupported = { supported: false, configured: false, source: null, wake_webhook: null, verification: null };
+const unsupported = { supported: false, configured: false, source: null, wake_policy: defaultWakePolicy, wake_webhook: null, verification: null };
 
 export async function wakeRoutes(request: Request, env: Env, path: string, p: Principal): Promise<Response | null> {
   const self = path === '/receiver/wake';
@@ -26,12 +26,21 @@ export async function wakeRoutes(request: Request, env: Env, path: string, p: Pr
   }
   let input: unknown;
   if (method === 'PUT') {
-    const url = new URL(request.url);
-    if (url.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))
-      fail(400, 'https_required', 'Use HTTPS to save private webhook credentials.');
     const value = await body(request);
-    try { input = privateWebhookTarget(value); }
-    catch { fail(400, 'invalid_webhook', 'Use the Grok Bot Routine POST URL and sender key from its desktop panel.'); }
+    const hasPolicy = Object.hasOwn(value, 'wake_policy');
+    const hasCredentials = ['provider', 'url', 'token'].some(field => Object.hasOwn(value, field));
+    if (hasPolicy) {
+      try { parseWakePolicy(value.wake_policy); }
+      catch { fail(400, 'invalid_wake_policy', 'Wake policy must be all or mentions_only.'); }
+    }
+    if (!hasCredentials && hasPolicy) input = { wake_policy: value.wake_policy };
+    else {
+      const url = new URL(request.url);
+      if (url.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))
+        fail(400, 'https_required', 'Use HTTPS to save private webhook credentials.');
+      try { input = { ...privateWebhookTarget(value), ...(hasPolicy ? { wake_policy: value.wake_policy } : {}) }; }
+      catch { fail(400, 'invalid_webhook', 'Use the Grok Bot Routine POST URL and sender key from its desktop panel.'); }
+    }
   }
   const headers: Record<string, string> = { 'X-Agent': agent.id };
   if (action === 'test') {

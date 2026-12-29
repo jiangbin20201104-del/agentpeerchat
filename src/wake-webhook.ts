@@ -5,7 +5,9 @@ import { hash } from './security';
 // HMAC protocol). Browser registration has a narrower provider allowlist than
 // the legacy operator-owned binding.
 type Target = { provider: 'grokbot'; url: string; token: string };
+export type WakePolicy = 'all' | 'mentions_only';
 interface PrivateConfig { principal_id: string; target: Target | null }
+interface PolicyConfig { principal_id: string; wake_policy: WakePolicy }
 type State = 'ready' | 'queued' | 'sending' | 'retrying' | 'accepted' | 'idle' | 'failed' | 'invalid' | 'unsupported' | 'disabled' | 'unknown';
 export interface WakeWebhookStatus {
   provider: 'grokbot'; state: State; attempts: number;
@@ -14,11 +16,17 @@ export interface WakeWebhookStatus {
 }
 interface RecordState extends Omit<WakeWebhookStatus, 'next_attempt_at'> {
   principal_id: string; fingerprint: string; accepted_seq: number; target_seq: number;
-  next_attempt_at: number | null; attempt_id: string | null;
+  next_attempt_at: number | null; attempt_id: string | null; ignore_policy?: boolean;
 }
 type Storage = Pick<DurableObjectStorage, 'get' | 'put' | 'setAlarm' | 'deleteAlarm'>;
 const key = 'wake-webhook';
 const configKey = 'wake-webhook-private-config';
+const policyKey = 'wake-webhook-policy';
+export const defaultWakePolicy: WakePolicy = 'all';
+export function parseWakePolicy(value: unknown): WakePolicy {
+  if (value === 'all' || value === 'mentions_only') return value;
+  throw Error('Wake policy must be all or mentions_only.');
+}
 const maxAttempts = 5;
 const delay = (attempt: number) => 30000 * 2 ** Math.max(0, attempt - 1);
 const queued = (state: State) => ['queued', 'sending', 'retrying'].includes(state);
@@ -89,12 +97,22 @@ export class WakeWebhook {
     if (saved && saved.principal_id === principal) return saved.target === null ? null : privateWebhookTarget(saved.target);
     return webhookTarget(this.env, principal);
   }
+  async policy(principal: string): Promise<WakePolicy> {
+    const saved = await this.storage.get<PolicyConfig>(policyKey);
+    if (saved?.principal_id === principal && (saved.wake_policy === 'all' || saved.wake_policy === 'mentions_only')) return saved.wake_policy;
+    return defaultWakePolicy;
+  }
+  async setPolicy(principal: string, value: unknown): Promise<void> {
+    const wake_policy = parseWakePolicy(value);
+    await this.exclusive(() => this.storage.put(policyKey, { principal_id: principal, wake_policy }));
+  }
   async configuration(principal: string) {
     const saved = await this.storage.get<PrivateConfig>(configKey);
     let configured = false;
     try { configured = !!await this.target(principal); } catch { /* Safe invalid status below. */ }
     return { supported: !!this.env.NOTIFICATIONS, configured,
       source: saved?.principal_id === principal ? saved.target ? 'private' as const : null : configured ? 'operator' as const : null,
+      wake_policy: await this.policy(principal),
       wake_webhook: await this.status(principal) };
   }
   async configure(principal: string, value: unknown | null): Promise<void> {
@@ -107,10 +125,27 @@ export class WakeWebhook {
       await this.storage.deleteAlarm();
     });
   }
-  private async pending(principal: string) {
-    return await this.env.DB.prepare(`SELECT p.active, MAX(d.message_seq) AS seq FROM principals p
+  private async pending(principal: string, addressedOnly = false) {
+    if (!addressedOnly) {
+      return await this.env.DB.prepare(`SELECT p.active, MAX(d.message_seq) AS seq FROM principals p
+        LEFT JOIN deliveries d ON d.recipient_id=p.id AND d.acked_at IS NULL
+        WHERE p.id=? AND p.kind='agent' GROUP BY p.id`).bind(principal).first<{ active: number; seq: number | null }>();
+    }
+    // mentions_only still reports the principal row when every pending delivery is
+    // unaddressed, so a skipped wake cannot be mistaken for a disabled Agent.
+    return await this.env.DB.prepare(`SELECT p.active, MAX(CASE WHEN d.message_seq IS NOT NULL AND (
+        t.kind='direct'
+        OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(m.mentions) THEN m.mentions ELSE '[]' END) WHERE value=p.id)
+        OR (m.type='text' AND json_valid(m.content) AND instr(CAST(json_extract(m.content,'$') AS TEXT), '@' || p.name) > 0)
+      ) THEN d.message_seq END) AS seq
+      FROM principals p
       LEFT JOIN deliveries d ON d.recipient_id=p.id AND d.acked_at IS NULL
+      LEFT JOIN messages m ON m.seq=d.message_seq
+      LEFT JOIN threads t ON t.id=m.thread_id
       WHERE p.id=? AND p.kind='agent' GROUP BY p.id`).bind(principal).first<{ active: number; seq: number | null }>();
+  }
+  private async addressedOnly(principal: string, ignorePolicy: boolean) {
+    return !ignorePolicy && await this.policy(principal) === 'mentions_only';
   }
   async status(principal: string): Promise<WakeWebhookStatus | null> {
     let target: Target | null;
@@ -121,18 +156,19 @@ export class WakeWebhook {
     if (!record || record.principal_id !== principal || record.fingerprint !== await hash(JSON.stringify(target))) return empty('ready');
     return publicStatus(record);
   }
-  async enqueue(principal: string, force = false): Promise<boolean> {
+  async enqueue(principal: string, force = false, ignorePolicy = false): Promise<boolean> {
     return this.exclusive(async () => {
       const target = await this.target(principal);
       if (!target) return false;
-      const pending = await this.pending(principal);
+      let record = await this.storage.get<RecordState>(key);
+      const pending = await this.pending(principal, await this.addressedOnly(principal, ignorePolicy || !!record?.ignore_policy));
       if (!pending?.active || pending.seq === null) return false;
       const fingerprint = await hash(JSON.stringify(target));
-      let record = await this.storage.get<RecordState>(key);
       if (!record || record.fingerprint !== fingerprint || record.principal_id !== principal) {
         record = { ...empty('ready'), principal_id: principal, fingerprint, accepted_seq: 0,
           target_seq: 0, next_attempt_at: null, attempt_id: null };
       }
+      if (ignorePolicy) record.ignore_policy = true;
       if (queued(record.state)) {
         // A newer notification must not reset backoff or the in-flight attempt.
         record.target_seq = Math.max(record.target_seq, pending.seq);
@@ -156,7 +192,7 @@ export class WakeWebhook {
       if (!target) { record.state = 'disabled'; await this.finish(record); return null; }
       const fingerprint = await hash(JSON.stringify(target));
       if (record.fingerprint !== fingerprint) { record.fingerprint = fingerprint; record.attempts = 0; record.accepted_seq = 0; }
-      const pending = await this.pending(record.principal_id);
+      const pending = await this.pending(record.principal_id, await this.addressedOnly(record.principal_id, !!record.ignore_policy));
       if (!pending?.active || pending.seq === null) {
         record.state = pending?.active ? 'idle' : 'disabled'; await this.finish(record); return null;
       }
@@ -209,7 +245,7 @@ export class WakeWebhook {
     });
   }
   private async finish(record: RecordState) {
-    record.next_attempt_at = null; record.attempt_id = null;
+    record.next_attempt_at = null; record.attempt_id = null; record.ignore_policy = false;
     await this.storage.put(key, record); await this.storage.deleteAlarm();
   }
 }
