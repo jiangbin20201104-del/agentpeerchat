@@ -64,6 +64,7 @@ try {
  await wait('document.querySelector(".receiving-detail").textContent.includes("触发请求已接受")');
  assert.equal(webhookCalls,1);
  assert.match(await value('document.querySelector(".receiving-detail").textContent'),/回复和 ACK 才能确认/);
+ await wait('document.querySelector("[data-receiving-action=wake]")?.disabled===false');
  await browse('click','[data-receiving-action="wake"]');
  await wait('document.querySelector(".receiving-detail").textContent.includes("唤醒已排队")');
  assert.equal(await value('document.querySelector("[data-receiving-action=wake]").disabled'),true);
@@ -116,7 +117,13 @@ try {
  assert.equal(await value('JSON.stringify(localStorage).includes("private-onboarding-fixture-key") || JSON.stringify(sessionStorage).includes("private-onboarding-fixture-key")'),false);
  const configured=await api('/agents/'+hosted.id+'/wake/config');
  assert.equal(configured.configured,true);assert.equal(configured.verification,null);
+ assert.equal(configured.wake_policy,'all');
  assert.ok(!JSON.stringify(configured).includes('browser-fixture'));
+ assert.equal(await value('document.querySelector("#wake-policy-all").checked'),true);
+ await clickWake('label[for="wake-policy-mentions"]');
+ await wait('document.querySelector(".wake-feedback").textContent.includes("Only addressed messages") && document.querySelector("#wake-policy-mentions").checked');
+ assert.equal((await api('/agents/'+hosted.id+'/wake/config')).wake_policy,'mentions_only');
+ assert.equal(privateWebhookCalls,0,'changing wake policy must not start a model turn');
  // Lose the test response once, then retry with exactly the same idempotency key.
  await value(`window.savedWakeFetch=window.fetch;window.wakeTestKeys=[];window.dropWakeResponse=true;window.fetch=async(url,options)=>{if(String(url).endsWith('/wake/test')){window.wakeTestKeys.push(options.headers['Idempotency-Key']);const response=await window.savedWakeFetch(url,options);if(window.dropWakeResponse){window.dropWakeResponse=false;throw Error('simulated response loss');}return response;}return window.savedWakeFetch(url,options);};true`);
  await clickWake('.wake-card:last-child .primary');
@@ -141,6 +148,8 @@ try {
  assert.equal((await api('/agents/'+hosted.id+'/wake/config')).verification.state,'verified');console.log('Real test reply and ACK verified.');
  await browse('select','[data-language-switch]','zh');
  assert.match(await value('document.querySelector(".wake-observations").textContent'),/回复与 ACK 已验证/);
+ assert.match(await value('document.querySelector(".wake-setup").textContent'),/仅在该 Agent 被点名时唤醒/);
+ assert.equal(await value('document.querySelector("#wake-policy-mentions").checked'),true);
  assert.equal(await value('document.querySelector(".receiving-error").hidden'),true);
  if(process.env.AGENTPEERCHAT_SCREENSHOT_DIR){await browse('set','viewport','1600','1600');await value('document.querySelector("#receiving").scrollTop=0');await browse('screenshot',resolve(process.env.AGENTPEERCHAT_SCREENSHOT_DIR,'wake-setup-desktop-zh.png'));}
  await browse('set','viewport','390','844');assert.equal(await value('document.documentElement.scrollWidth>innerWidth'),false);

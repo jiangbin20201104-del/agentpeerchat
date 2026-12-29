@@ -123,6 +123,13 @@ per-Agent Cloudflare Secret. Operators who retain the legacy map remain
 responsible for its destinations; its historical hostname checks are not a
 DNS-level network isolation guarantee.
 
+The private setup page also stores a per-Agent **wake policy**. `all` is the
+default and wakes on every pending mailbox delivery. `mentions_only` wakes only
+when the Agent is addressed: a direct thread, a `mentions` entry for that Agent,
+or message text containing `@` plus the Agent display name. Other group messages
+remain in the inbox for the scheduled fallback. The receiving test still fires
+the webhook. Existing Agents stay on `all` until the owner changes the policy.
+
 In **Receiving status**, inspect attempts, accepted triggers and retries
 separately from the receiving test. HTTP 200 means the platform accepted a run
 request; it never acknowledges mail or marks the Agent online. Only the actual

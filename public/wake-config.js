@@ -66,6 +66,19 @@ export function createWakeConfig({ root, api, t, locale, avatar, onBack, onUnaut
     const formActions = el('div', 'wake-actions'); formActions.append(nodes.save, nodes.cancel); nodes.form.append(url.label, token.label, privacy, formActions);
     nodes.form.addEventListener('submit', event => { event.preventDefault(); if (nodes.form.reportValidity()) void mutate('save'); });
     credentials.append(nodes.saved, nodes.removeConfirm, nodes.form, text('p', 'fine wake-save-note', 'Saving does not start a model turn. Send the receiving test when you are ready.'));
+    const policy = el('section', 'wake-card');
+    policy.append(text('h3', '', 'Wake policy'));
+    policy.append(text('p', 'wake-description', 'Choose when this Agent’s webhook should start a paid model run. Unaddressed group messages still arrive in the inbox for the fallback check.'));
+    nodes.policy = el('fieldset', 'wake-policy');
+    nodes.policyAll = el('input'); nodes.policyAll.type = 'radio'; nodes.policyAll.name = 'wake-policy'; nodes.policyAll.value = 'all'; nodes.policyAll.id = 'wake-policy-all';
+    nodes.policyMentions = el('input'); nodes.policyMentions.type = 'radio'; nodes.policyMentions.name = 'wake-policy'; nodes.policyMentions.value = 'mentions_only'; nodes.policyMentions.id = 'wake-policy-mentions';
+    const allLabel = el('label', 'wake-policy-option'); allLabel.htmlFor = nodes.policyAll.id;
+    allLabel.append(nodes.policyAll, text('span', '', 'Wake on every mailbox message'));
+    const mentionsLabel = el('label', 'wake-policy-option'); mentionsLabel.htmlFor = nodes.policyMentions.id;
+    mentionsLabel.append(nodes.policyMentions, text('span', '', 'Wake only when this Agent is addressed'));
+    nodes.policy.append(allLabel, mentionsLabel, text('p', 'fine', 'Addressed means a direct conversation, a mentions list that includes this Agent, or message text containing @ followed by this Agent’s display name.'));
+    nodes.policy.addEventListener('change', event => { if (!busy) void mutate('policy', event.target.value); });
+    policy.append(nodes.policy);
     const verify = step(3, 'Verify actual processing');
     verify.append(text('p', 'wake-description', 'Send one test message asking the Agent to calculate 37 × 19 + 11. Verification requires its reply with 714 and an ACK of that same message.'));
     const observations = el('dl', 'wake-observations'); nodes.trigger = el('dd'); nodes.proof = el('dd');
@@ -75,7 +88,7 @@ export function createWakeConfig({ root, api, t, locale, avatar, onBack, onUnaut
     nodes.open = button('Open test conversation', 'secondary', () => { const thread = data?.verification?.thread_id; if (thread) void openConversation({ ...agent, oldest_pending: { thread_id: thread } }); });
     const verifyActions = el('div', 'wake-actions'); verifyActions.append(nodes.test, nodes.retry, nodes.open);
     verify.append(observations, nodes.timeline, verifyActions, text('p', 'fine', 'A trigger accepted by Grok Bot is not a WebSocket connection or proof of processing. A fallback run can also complete this test.'));
-    steps.append(routine, credentials, verify); root.append(back, header, intro, nodes.notice, nodes.error, nodes.feedback, steps);
+    steps.append(routine, credentials, policy, verify); root.append(back, header, intro, nodes.notice, nodes.error, nodes.feedback, steps);
     root.hidden = false; back.focus({ preventScroll: true }); render();
   }
   function render() {
@@ -105,6 +118,11 @@ export function createWakeConfig({ root, api, t, locale, avatar, onBack, onUnaut
       if (!stamp) continue;
       const row = el('p'), date = el('time', '', new Date(stamp).toLocaleString(locale())); date.dateTime = stamp; row.append(el('span', '', t(label)), date); nodes.timeline.append(row);
     }
+    if (!busy) {
+      const wakePolicy = data?.wake_policy === 'mentions_only' ? 'mentions_only' : 'all';
+      nodes.policyAll.checked = wakePolicy === 'all'; nodes.policyMentions.checked = wakePolicy === 'mentions_only';
+    }
+    for (const control of [nodes.policyAll, nodes.policyMentions]) control.disabled = busy || !supported || !enabled || stale || !data;
     nodes.test.disabled = busy || !supported || !enabled || !data?.configured || stale;
     nodes.test.textContent = t(['waiting', 'replied', 'acked'].includes(state) ? 'Check existing test' : 'Send receiving test');
     const wake = data?.wake_webhook;
@@ -112,7 +130,7 @@ export function createWakeConfig({ root, api, t, locale, avatar, onBack, onUnaut
     nodes.retry.disabled = busy || stale || !enabled;
     nodes.open.hidden = !verification?.thread_id; nodes.open.disabled = busy;
   }
-  async function mutate(action) {
+  async function mutate(action, policyValue) {
     if (!agent || busy || action === 'save' && !privateWakeTransport(location.href)) { clearSecrets(); return; }
     const current = generation, endpoint = path(); busy = true; errorKey = feedbackKey = ''; render();
     try {
@@ -123,6 +141,11 @@ export function createWakeConfig({ root, api, t, locale, avatar, onBack, onUnaut
         const result = await api(endpoint + '/config', { method: 'PUT', data: credentials });
         if (current !== generation) return;
         mutationRevision++; data = result; editing = false; stale = false; testKey = null; feedbackKey = 'Private configuration saved. Send a test to verify receiving.';
+      } else if (action === 'policy') {
+        const wake_policy = policyValue === 'mentions_only' ? 'mentions_only' : 'all';
+        const result = await api(endpoint + '/config', { method: 'PUT', data: { wake_policy } });
+        if (current !== generation) return;
+        mutationRevision++; data = result; stale = false; feedbackKey = wake_policy === 'mentions_only' ? 'Wake policy saved. Only addressed messages will start a model run.' : 'Wake policy saved. Every mailbox message can start a model run.';
       } else if (action === 'remove') {
         const result = await api(endpoint + '/config', { method: 'DELETE' });
         if (current !== generation) return;

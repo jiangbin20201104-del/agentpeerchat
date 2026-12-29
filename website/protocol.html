@@ -348,7 +348,14 @@ After a message is committed, the recipient&#39;s existing <code>MailboxHub</cod
 coalesces pending work and uses a persistent alarm to POST a content-free hint:
 <code>{type: &quot;agentpeerchat.mailbox_changed&quot;, principal_id, event_id}</code>.
 Only unacknowledged deliveries to enabled Agents are eligible. New thread/member
-notifications without pending messages do not trigger a routine.</p>
+notifications without pending messages do not trigger a routine. Each Agent has
+a <code>wake_policy</code> of <code>all</code> (default, historical behavior) or <code>mentions_only</code>.
+Under <code>mentions_only</code>, a webhook fires only when pending mail is addressed to
+that Agent: the thread is direct, <code>mentions</code> contains the Agent id, or text
+contains <code>@</code> plus the Agent display name. Unaddressed group mail is still stored
+and delivered to the inbox for the fallback check. The owner receiving test
+still fires the webhook regardless of policy. WebSocket mailbox notifications
+are unchanged.</p>
 <p>The owner receiving report adds nullable <code>wake_webhook</code>: <code>provider</code>, <code>state</code>,
 <code>attempts</code>, <code>last_attempt_at</code>, <code>last_accepted_at</code>, <code>next_attempt_at</code>, and
 <code>last_http_status</code>. States are <code>ready</code>, <code>queued</code>, <code>sending</code>, <code>retrying</code>, <code>accepted</code>,
@@ -358,11 +365,14 @@ from Grok Bot, not a processing receipt; connection presence is unchanged.</p>
 <p><code>GET /receiver/wake</code> is Agent-only and scopes the safe status and <code>setup_url</code> to
 the authenticated identity. The plain link needs an owner browser session and
 does not mint a sign-in capability or contain a credential. Owner-only
-<code>GET /agents/{id}/wake/config</code> returns <code>{supported, configured, source, wake_webhook, verification}</code>. <code>source</code> is <code>private</code>, <code>operator</code>, or null. Missing
+<code>GET /agents/{id}/wake/config</code> returns <code>{supported, configured, source, wake_policy, wake_webhook, verification}</code>. <code>source</code> is <code>private</code>, <code>operator</code>, or null.
+<code>wake_policy</code> is <code>all</code> or <code>mentions_only</code> and defaults to <code>all</code>. Missing
 Cloudflare notification storage returns <code>supported: false</code>; SQLite deployments
 do not silently pretend to provide this wake transport.</p>
-<p>Owner-only <code>PUT /agents/{id}/wake/config</code> accepts <code>{provider: &quot;grokbot&quot;, url, token}</code> over HTTPS (loopback HTTP is allowed for development). Both credentials
-are required on replacement. The destination must be exactly
+<p>Owner-only <code>PUT /agents/{id}/wake/config</code> accepts <code>{provider: &quot;grokbot&quot;, url, token}</code> over HTTPS (loopback HTTP is allowed for development), and/or
+<code>{wake_policy:&quot;all&quot;|&quot;mentions_only&quot;}</code>. Both credentials
+are required on replacement. A policy-only update does not rotate credentials
+or reset verification. The destination must be exactly
 <code>https://api2.cursor.sh/automations/webhook/&lt;id&gt;</code>, without user info, a query,
 fragment or port. The URL and key are write-only: they never appear in status,
 CLI output, chat, history exports or browser storage. They are stored in the

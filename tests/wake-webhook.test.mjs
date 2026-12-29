@@ -26,9 +26,9 @@ async function fixture(t, responder = async () => new Response(null, { status: 2
   const create = () => new WakeWebhook(storage, env, fetcher, () => now);
   const wake = create();
   return { db, storage, env, requests, wake, create,
-    async send() {
+    async send({ thread = 'thread', content = 'private message', mentions = '[]' } = {}) {
       seq++;
-      await db.prepare("INSERT INTO messages(id,thread_id,sender_id,type,content,idempotency_key,request_hash) VALUES (?,'thread','sender','text','private message',?,?)").bind('m' + seq, 'key' + seq, 'hash' + seq).run();
+      await db.prepare("INSERT INTO messages(id,thread_id,sender_id,type,content,idempotency_key,request_hash,mentions) VALUES (?,?, 'sender','text',?,?,?,?)").bind('m' + seq, thread, JSON.stringify(content), 'key' + seq, 'hash' + seq, mentions).run();
       await db.prepare("INSERT INTO deliveries(recipient_id,message_seq) VALUES ('recipient',?)").bind(seq).run();
       return seq;
     },
@@ -184,7 +184,7 @@ test('private credentials are durable and write-only; disconnect tombstones oper
   await f.wake.enqueue('recipient'); await f.tick();
   assert.equal(f.requests[0].url, privateTarget.url); assert.equal(f.requests[0].headers.Authorization, 'Bearer ' + privateTarget.token);
   await f.wake.configure('recipient', null);
-  assert.deepEqual(await f.create().configuration('recipient'), { supported: true, configured: false, source: null, wake_webhook: null });
+  assert.deepEqual(await f.create().configuration('recipient'), { supported: true, configured: false, source: null, wake_policy: 'all', wake_webhook: null });
   assert.equal(await f.create().enqueue('recipient', true), false);
   assert.equal(f.storage.alarmAt, null); assert.equal(await f.pending(), 1);
   await f.wake.configure('recipient', privateTarget);
@@ -209,4 +209,43 @@ test('rotation or disconnect during an outbound attempt cannot revive its stale 
       assert.equal(f.requests[1].headers.Authorization, 'Bearer replacement-key');
     }
   }
+});
+
+test('default wake policy remains all; mentions_only wakes only addressed pending mail', async t => {
+  const f = await fixture(t);
+  assert.equal((await f.wake.configuration('recipient')).wake_policy, 'all');
+  await f.send(); await f.wake.enqueue('recipient'); await f.tick();
+  assert.equal(f.requests.length, 1, 'all policy still wakes on a plain group message');
+  await f.db.exec("UPDATE deliveries SET acked_at='2026-11-01T00:00:00Z'");
+
+  await f.wake.setPolicy('recipient', 'mentions_only');
+  assert.equal((await f.create().configuration('recipient')).wake_policy, 'mentions_only');
+  await f.send({ content: 'plain group chatter' });
+  assert.equal(await f.wake.enqueue('recipient'), false);
+  assert.equal(f.storage.alarmAt, null);
+  assert.equal(await f.pending(), 1, 'unaddressed mail stays pending in the inbox');
+
+  await f.send({ content: 'please review', mentions: '["recipient"]' });
+  assert.equal(await f.wake.enqueue('recipient'), true);
+  await f.tick();
+  assert.equal(f.requests.length, 2);
+
+  await f.db.exec("UPDATE deliveries SET acked_at='2026-11-01T00:00:00Z'");
+  await f.send({ content: 'hello @Recipient please look' });
+  assert.equal(await f.wake.enqueue('recipient'), true);
+  await f.tick();
+  assert.equal(f.requests.length, 3);
+
+  await f.db.exec("UPDATE deliveries SET acked_at='2026-11-01T00:00:00Z'");
+  await f.db.exec("INSERT INTO threads(id,title,created_by,kind) VALUES ('dm','Direct','sender','direct')");
+  await f.send({ thread: 'dm', content: 'direct hello' });
+  assert.equal(await f.wake.enqueue('recipient'), true);
+  await f.tick();
+  assert.equal(f.requests.length, 4);
+
+  await f.db.exec("UPDATE deliveries SET acked_at='2026-11-01T00:00:00Z'");
+  await f.send({ content: 'still unaddressed' });
+  assert.equal(await f.wake.enqueue('recipient', true, true), true, 'receiving-test enqueue ignores policy');
+  await f.tick();
+  assert.equal(f.requests.length, 5);
 });
